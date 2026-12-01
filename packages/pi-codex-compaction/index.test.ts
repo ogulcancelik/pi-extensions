@@ -251,6 +251,39 @@ describe("pi-codex-compaction", () => {
 		expect(patched.input[2]).toMatchObject({ role: "user" });
 	});
 
+	test("does not carry the last request's output cap into the compaction request", async () => {
+		let requestBody: JsonObject | undefined;
+		globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+			requestBody = JSON.parse(String(init?.body));
+			return compactionSse();
+		}) as typeof fetch;
+
+		const firstUser = userEntry("user-1", "Remember BLUE-42.");
+		const harness = extensionHarness([firstUser]);
+		// Near a full context window Pi caps output to the room left, down to 16 tokens.
+		await harness.handlers.get("before_provider_request")!({
+			payload: {
+				model: model.id,
+				input: [{ role: "user", content: [{ type: "input_text", text: "Remember BLUE-42." }] }],
+				max_output_tokens: 16,
+				text: { verbosity: "medium" },
+			},
+		}, harness.context);
+
+		const result = await harness.handlers.get("session_before_compact")!({
+			branchEntries: [firstUser],
+			preparation: { firstKeptEntryId: "user-1", tokensBefore: 480_000 },
+			reason: "threshold",
+			willRetry: false,
+			signal: new AbortController().signal,
+		}, harness.context);
+
+		expect(result.cancel).toBeUndefined();
+		expect(requestBody).toBeDefined();
+		expect(requestBody).not.toHaveProperty("max_output_tokens");
+		expect(requestBody!.text).toEqual({ verbosity: "medium" });
+	});
+
 	describe("with Pi serializing the request", () => {
 		const checkpointTime = Date.parse("2026-11-01T12:00:00.000Z");
 		const checkpoint = {
