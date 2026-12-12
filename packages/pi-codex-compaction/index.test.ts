@@ -3,6 +3,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { needsLegacyCompactionFallback, registerCodexCompactionExtension } from "./index.ts";
 import {
 	buildReplacementHistory,
+	callRemoteCompaction,
 	effectiveInputForBranch,
 	findNativeCheckpoint,
 	mergeFeatureHeader,
@@ -186,7 +187,9 @@ describe("pi-codex-compaction", () => {
 	test("runs native compaction and never replays the local marker", async () => {
 		let requestBody: JsonObject | undefined;
 		let requestHeaders: Headers | undefined;
-		globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+		let requestUrl: string | undefined;
+		globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+			requestUrl = String(url);
 			requestBody = JSON.parse(String(init?.body));
 			requestHeaders = new Headers(init?.headers);
 			return compactionSse();
@@ -194,6 +197,11 @@ describe("pi-codex-compaction", () => {
 
 		const firstUser = userEntry("user-1", "Remember BLUE-42.");
 		const harness = extensionHarness([firstUser]);
+		harness.context.modelRegistry.getApiKeyAndHeaders = async () => ({
+			ok: true, apiKey: token(), baseUrl: "https://example.invalid/codex", headers: { "x-removed": null },
+		});
+		const payload = { model: model.id, input: [], max_output_tokens: 16, text: { verbosity: "medium" } };
+		await harness.handlers.get("before_provider_request")!({ payload }, harness.context);
 		const compact = harness.handlers.get("session_before_compact")!;
 		const result = await compact({
 			branchEntries: [firstUser],
@@ -204,6 +212,11 @@ describe("pi-codex-compaction", () => {
 		}, harness.context);
 
 		expect(result.cancel).toBeUndefined();
+		expect(requestUrl).toBe("https://example.invalid/codex/responses");
+		expect(requestHeaders!.has("x-removed")).toBe(false);
+		expect(payload.max_output_tokens).toBe(16);
+		expect(requestBody).not.toHaveProperty("max_output_tokens");
+		expect(requestBody!.text).toEqual({ verbosity: "medium" });
 		expect(result.compaction.summary).toContain("OpenAI Codex native compaction checkpoint");
 		expect(result.compaction.details.kind).toBe(NATIVE_COMPACTION_KIND);
 		expect(result.compaction.details.replacementHistory.at(-1)).toEqual({
@@ -359,6 +372,47 @@ describe("pi-codex-compaction", () => {
 			"running",
 			"failed",
 		]);
+	});
+
+	test("finishes at response.completed even when the connection stays open", async () => {
+		const bytes = await compactionSse().arrayBuffer();
+		let cancelled = false;
+		const stream = new ReadableStream({
+			start(controller) { controller.enqueue(new Uint8Array(bytes)); },
+			cancel() { cancelled = true; },
+		});
+		const result = await callRemoteCompaction({
+			url: "https://example.invalid", headers: new Headers(), body: {}, model,
+			fetchImpl: (async () => new Response(stream)) as typeof fetch,
+		});
+		expect(result.compactionItem.encrypted_content).toBe("opaque-state");
+		expect(cancelled).toBe(true);
+	});
+
+	test("rejects empty checkpoints both from Codex and on resume", async () => {
+		await expect(callRemoteCompaction({
+			url: "https://example.invalid", headers: new Headers(), body: {}, model,
+			fetchImpl: (async () => compactionSse(" ")) as typeof fetch,
+		})).rejects.toThrow("encrypted_content");
+		const checkpoint = nativeCheckpoint("bad", null) as any;
+		checkpoint.details.replacementHistory[0].encrypted_content = "";
+		expect(findNativeCheckpoint([checkpoint]).status).toBe("invalid");
+	});
+
+	test("honors Retry-After and stops waiting on abort", async () => {
+		const controller = new AbortController();
+		let calls = 0;
+		const pending = callRemoteCompaction({
+			url: "https://example.invalid", headers: new Headers(), body: {}, model, signal: controller.signal,
+			fetchImpl: (async () => {
+				calls++;
+				return new Response("busy", { status: 429, headers: { "Retry-After": "30" } });
+			}) as typeof fetch,
+		});
+		await Bun.sleep(10);
+		controller.abort(new Error("cancelled"));
+		await expect(pending).rejects.toThrow("cancelled");
+		expect(calls).toBe(1);
 	});
 
 	test("retries a message-less compaction stream error", async () => {
@@ -611,6 +665,28 @@ describe("pi-codex-compaction", () => {
 		}, otherContext)).toBeUndefined();
 	});
 
+	test("switching away hides only the native marker, not retained messages or Pi summaries", () => {
+		const checkpoint = nativeCheckpoint("checkpoint", null);
+		const harness = extensionHarness([checkpoint], "1.10.0");
+		const context = harness.handlers.get("context")!;
+		const summary = { role: "compactionSummary", summary: "local marker" };
+		const kept = { role: "user", content: "keep me" };
+		const event = { messages: [summary, kept] };
+		for (const other of [
+			{ provider: "openai", api: "openai-responses" },
+			{ provider: "other", api: model.api },
+			{ provider: model.provider, api: "openai-responses" },
+		]) {
+			const ctx = { ...harness.context, model: { ...model, ...other } };
+			expect(context(event, ctx).messages).toEqual([kept]);
+			const headers = {};
+			harness.handlers.get("before_provider_headers")!({ headers }, ctx);
+			expect(headers).toEqual({});
+		}
+		harness.setBranch([{ ...checkpoint, details: undefined } as SessionEntry]);
+		expect(context(event, { ...harness.context, model: undefined })).toBeUndefined();
+	});
+
 	test("aborts rather than sending a malformed local checkpoint", async () => {
 		const firstUser = userEntry("user-1", "hello");
 		const malformed = {
@@ -732,7 +808,10 @@ describe("native compaction helpers", () => {
 		expect(JSON.stringify(input)).not.toContain("context overflow");
 	});
 
-	test("drops foreign reasoning state and response item ids", () => {
+	test.each([
+		{ provider: "xai", api: "openai-responses", model: "grok-4.6" },
+		{ provider: model.provider, api: model.api, model: "another-codex-model" },
+	])("drops foreign reasoning state and response item ids for $model", (source) => {
 		const user = userEntry("user-1", "review this change");
 		const assistant = {
 			type: "message",
@@ -741,9 +820,7 @@ describe("native compaction helpers", () => {
 			timestamp: new Date().toISOString(),
 			message: {
 				role: "assistant",
-				provider: "xai",
-				api: "openai-responses",
-				model: "grok-4.6",
+				...source,
 				stopReason: "toolUse",
 				timestamp: Date.now(),
 				content: [
@@ -819,6 +896,20 @@ describe("native compaction helpers", () => {
 		const reasoning = input.find((item) => item.type === "reasoning")!;
 		expect(reasoning.status).toBeUndefined();
 		expect(reasoning.encrypted_content).toBe("opaque-codex-state");
+	});
+
+	test("does not replay tool results whose calls were discarded", () => {
+		const result = {
+			type: "message", id: "result", parentId: null, timestamp: new Date().toISOString(),
+			message: { role: "toolResult", toolCallId: "missing", toolName: "read", content: [], timestamp: 1, isError: false },
+		} as SessionEntry;
+		expect(effectiveInputForBranch({ branch: [result], model, tools: [] })).toEqual([]);
+	});
+
+	test("does not retain entire text parts when their share of the budget rounds to zero", () => {
+		const content = ["abc", "d".repeat(100)].map((text) => ({ type: "input_text", text }));
+		const [retained] = retainRecentUserMessages([{ role: "user", content }], 1);
+		expect(retained!.content).toEqual([{ type: "input_text", text: "dd…d" }]);
 	});
 
 	test("retains only recent user messages before the opaque item", () => {

@@ -67,6 +67,10 @@ function isResponseItem(value: unknown): value is ResponseItem {
 	);
 }
 
+function isCompactionItem(item: ResponseItem): boolean {
+	return item.type === "compaction" && typeof item.encrypted_content === "string" && item.encrypted_content.trim() !== "";
+}
+
 export function parseNativeCompactionDetails(value: unknown): NativeCompactionDetails | undefined {
 	if (!isJsonObject(value)) return undefined;
 	if (value.kind !== NATIVE_COMPACTION_KIND || value.version !== NATIVE_COMPACTION_VERSION) return undefined;
@@ -77,7 +81,7 @@ export function parseNativeCompactionDetails(value: unknown): NativeCompactionDe
 	const compactionItems = replacementHistory.filter((item) => item.type === "compaction");
 	if (
 		compactionItems.length !== 1 ||
-		typeof compactionItems[0]?.encrypted_content !== "string" ||
+		!isCompactionItem(compactionItems[0]!) ||
 		replacementHistory.at(-1)?.type !== "compaction"
 	) {
 		return undefined;
@@ -217,12 +221,12 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 				messageIndex++;
 				continue;
 			}
-			const isSameProviderAndApi = message.provider === model.provider && message.api === model.api;
+			const isSameModel = message.provider === model.provider && message.api === model.api && message.model === model.id;
 			let textIndex = 0;
 			for (const block of message.content) {
 				if (!isJsonObject(block)) continue;
 				if (block.type === "thinking" && typeof block.thinkingSignature === "string") {
-					if (isSameProviderAndApi) {
+					if (isSameModel) {
 						try {
 							const reasoning = JSON.parse(block.thinkingSignature);
 							if (isJsonObject(reasoning) && reasoning.type === "reasoning") {
@@ -235,7 +239,7 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 					continue;
 				}
 				if (block.type === "text" && typeof block.text === "string") {
-					const signature = isSameProviderAndApi ? textSignature(block.textSignature) : {};
+					const signature = isSameModel ? textSignature(block.textSignature) : {};
 					const fallbackId = textIndex === 0 ? `msg_pi_${messageIndex}` : `msg_pi_${messageIndex}_${textIndex}`;
 					textIndex++;
 					const rawId = signature.id || fallbackId;
@@ -252,7 +256,7 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 				if (block.type === "toolCall" && typeof block.id === "string") {
 					const [rawCallId, rawItemId] = block.id.split("|");
 					const callId = normalizedCallId(rawCallId);
-					const itemId = isSameProviderAndApi ? normalizedItemId(rawItemId) : undefined;
+					const itemId = isSameModel ? normalizedItemId(rawItemId) : undefined;
 					pendingToolCalls.set(block.id, callId);
 					items.push({
 						type: "function_call",
@@ -264,8 +268,8 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 				}
 			}
 		} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
-			const [rawCallId] = message.toolCallId.split("|");
-			const callId = normalizedCallId(rawCallId);
+			const callId = pendingToolCalls.get(message.toolCallId);
+			if (!callId) continue;
 			pendingToolCalls.delete(message.toolCallId);
 			items.push({ type: "function_call_output", call_id: callId, output: toolResultOutput(message, model) });
 
@@ -429,7 +433,8 @@ function approximateTokens(item: ResponseItem): number {
 
 function truncateMiddle(text: string, maxCharacters: number): string {
 	if (text.length <= maxCharacters) return text;
-	if (maxCharacters <= 1) return text.slice(-maxCharacters);
+	if (maxCharacters <= 0) return "";
+	if (maxCharacters === 1) return text.slice(-1);
 	const marker = "…";
 	const available = Math.max(0, maxCharacters - marker.length);
 	const head = Math.ceil(available / 2);
@@ -488,7 +493,7 @@ export function buildReplacementHistory(
 	preCompactionInput: ResponseItem[],
 	compactionItem: ResponseItem,
 ): ResponseItem[] {
-	if (compactionItem.type !== "compaction" || typeof compactionItem.encrypted_content !== "string") {
+	if (!isCompactionItem(compactionItem)) {
 		throw new Error("OpenAI Codex did not return a valid compaction item.");
 	}
 	return [...retainRecentUserMessages(preCompactionInput), cloneItem(compactionItem)];
@@ -533,6 +538,8 @@ export function buildCompactionRequestBody(params: {
 	else delete body.tools;
 	delete body.messages;
 	delete body.previous_response_id;
+	// Pi clamps normal replies to the remaining window, below the trigger's 20k minimum.
+	delete body.max_output_tokens;
 	return body;
 }
 
@@ -566,10 +573,13 @@ export function mergeFeatureHeader(existing: string | null | undefined): string 
 
 export function buildCodexHeaders(params: {
 	apiKey: string;
-	headers?: Record<string, string>;
+	headers?: Record<string, string | null>;
 	sessionId: string;
 }): Headers {
-	const headers = new Headers(params.headers);
+	const headers = new Headers();
+	for (const [name, value] of Object.entries(params.headers ?? {})) {
+		if (value !== null) headers.set(name, value);
+	}
 	headers.set("authorization", `Bearer ${params.apiKey}`);
 	headers.set("chatgpt-account-id", extractCodexAccountId(params.apiKey));
 	headers.set("originator", "pi");
@@ -584,7 +594,7 @@ export function buildCodexHeaders(params: {
 }
 
 function parseRetryDelay(response: Response): number | undefined {
-	const milliseconds = Number(response.headers.get("retry-after-ms"));
+	const milliseconds = Number(response.headers.get("retry-after-ms") ?? NaN);
 	if (Number.isFinite(milliseconds) && milliseconds >= 0) return milliseconds;
 	const retryAfter = response.headers.get("retry-after");
 	if (!retryAfter) return undefined;
@@ -602,6 +612,7 @@ class NonRetryableCompactionError extends Error {}
 class RetryableCompactionStreamError extends Error {}
 
 async function delay(ms: number, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
 	if (ms <= 0) return;
 	await new Promise<void>((resolve, reject) => {
 		const cleanup = () => signal?.removeEventListener("abort", onAbort);
@@ -663,19 +674,25 @@ async function parseSseResponse(response: Response): Promise<{ item: ResponseIte
 		}
 	};
 
-	while (true) {
-		const { done, value } = await reader.read();
-		buffer += decoder.decode(value, { stream: !done });
-		buffer = buffer.replace(/\r\n/g, "\n");
-		let boundary = buffer.indexOf("\n\n");
-		while (boundary >= 0) {
-			processBlock(buffer.slice(0, boundary));
-			buffer = buffer.slice(boundary + 2);
-			boundary = buffer.indexOf("\n\n");
+	try {
+		while (!completed) {
+			const { done, value } = await reader.read();
+			buffer += decoder.decode(value, { stream: !done });
+			buffer = buffer.replace(/\r\n/g, "\n");
+			let boundary = buffer.indexOf("\n\n");
+			while (!completed && boundary >= 0) {
+				processBlock(buffer.slice(0, boundary));
+				buffer = buffer.slice(boundary + 2);
+				boundary = buffer.indexOf("\n\n");
+			}
+			if (done) {
+				if (!completed && buffer.trim()) processBlock(buffer);
+				break;
+			}
 		}
-		if (done) break;
+	} finally {
+		void reader.cancel().catch(() => {});
 	}
-	if (buffer.trim()) processBlock(buffer);
 	if (!completed) {
 		throw new RetryableCompactionStreamError(
 			"OpenAI Codex compaction stream closed before response.completed.",
@@ -687,7 +704,7 @@ async function parseSseResponse(response: Response): Promise<{ item: ResponseIte
 		);
 	}
 	const item = compactionItems[0]!;
-	if (typeof item.encrypted_content !== "string") {
+	if (!isCompactionItem(item)) {
 		throw new NonRetryableCompactionError(
 			"OpenAI Codex returned a compaction item without encrypted_content.",
 		);
@@ -725,6 +742,7 @@ export async function callRemoteCompaction(params: {
 	const fetchImpl = params.fetchImpl ?? fetch;
 	let lastError: unknown;
 	for (let attempt = 0; attempt <= MAX_REMOTE_RETRIES; attempt++) {
+		params.signal?.throwIfAborted();
 		try {
 			const response = await fetchImpl(params.url, {
 				method: "POST",
@@ -755,9 +773,6 @@ export async function callRemoteCompaction(params: {
 }
 
 export function stripInputFromPayload(payload: JsonObject): JsonObject {
-	const shape = cloneItem(payload);
-	delete shape.input;
-	delete shape.messages;
-	delete shape.previous_response_id;
-	return shape;
+	const { input, messages, previous_response_id, ...shape } = payload;
+	return cloneItem(shape);
 }

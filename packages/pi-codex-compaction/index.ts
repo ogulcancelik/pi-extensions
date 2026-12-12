@@ -43,8 +43,6 @@ type PendingCheckpoint = {
 	marker: string;
 };
 
-type TranscriptMessage = { role: string; content?: unknown; timestamp?: unknown };
-
 type LegacyCompactionState = {
 	sessionId: string;
 	phase: "armed" | "compacting" | "compacted";
@@ -83,10 +81,6 @@ function localMarker(): string {
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
-}
-
-function effectiveBaseUrl(model: Model<any>): string | undefined {
-	return model.baseUrl;
 }
 
 function setFeatureHeader(headers: Record<string, string | null>): void {
@@ -158,7 +152,7 @@ export function registerCodexCompactionExtension(pi: ExtensionAPI, hostVersion =
 			sessionId,
 		});
 		const remote = await callRemoteCompaction({
-			url: resolveCodexResponsesUrl(effectiveBaseUrl(params.model)),
+			url: resolveCodexResponsesUrl(auth.baseUrl ?? params.model.baseUrl),
 			headers: buildCodexHeaders({ apiKey: auth.apiKey, headers: auth.headers, sessionId }),
 			body,
 			model: params.model,
@@ -191,8 +185,16 @@ export function registerCodexCompactionExtension(pi: ExtensionAPI, hostVersion =
 		pendingCheckpoint = undefined;
 	});
 
+	// Other providers can use Pi's retained messages, but not the local checkpoint marker.
+	pi.on("context", (event, ctx) => {
+		if (isOpenAICodexModel(ctx.model) || !event.messages.some((m) => m.role === "compactionSummary")) return;
+		const latest = ctx.sessionManager.getBranch().findLast((entry) => entry.type === "compaction");
+		if (!latest || !isJsonObject(latest.details) || latest.details.kind !== NATIVE_COMPACTION_KIND) return;
+		return { messages: event.messages.filter((m) => m.role !== "compactionSummary" || m.summary !== latest.summary) };
+	});
+
 	// Pi serializes the request around a placeholder; before_provider_request swaps in the checkpoint.
-	pi.on("context_with_system" as any, (event: { messages: TranscriptMessage[] }, ctx: ExtensionContext) => {
+	pi.on("context_with_system", (event, ctx) => {
 		pendingCheckpoint = undefined;
 		if (!isOpenAICodexModel(ctx.model)) return undefined;
 		const branch = ctx.sessionManager.getBranch() as SessionEntry[];
@@ -210,7 +212,7 @@ export function registerCodexCompactionExtension(pi: ExtensionAPI, hostVersion =
 			entryId: checkpoint.checkpoint.entryId,
 			marker,
 		};
-		const placeholder = {
+		const placeholder: (typeof event.messages)[number] = {
 			role: "user",
 			content: [{ type: "text", text: marker }],
 			timestamp: Date.parse(branch[checkpointIndex]!.timestamp),
