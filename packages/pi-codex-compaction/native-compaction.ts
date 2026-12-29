@@ -172,7 +172,9 @@ function toolResultOutput(message: JsonObject, model: Model<any>): unknown {
 	const content = Array.isArray(message.content) ? message.content : [];
 	const text = content
 		.flatMap((part) => isJsonObject(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : [])
-		.join("\n");
+		.join("\n")
+		// In Unicode mode, paired surrogates match as a single code point outside this range.
+		.replace(/[\uD800-\uDFFF]/gu, "");
 	const images = content.filter((part) => isJsonObject(part) && part.type === "image");
 	if (images.length === 0 || !model.input.includes("image")) {
 		return text || (images.length > 0 ? "(see attached image)" : "(no tool output)");
